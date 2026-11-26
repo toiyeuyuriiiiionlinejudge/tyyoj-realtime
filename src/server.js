@@ -1,7 +1,24 @@
 const http = require('http');
+const crypto = require('crypto');
 const { Server } = require('socket.io');
 
+function constantTimeStrEq(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const ha = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hb = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return a.length === b.length && crypto.timingSafeEqual(ha, hb);
+}
+
 const PORT = Number(process.env.PORT || 3000);
+
+const CONNECT_WINDOW_MS = 60_000;
+const MAX_CONNECTS_PER_IP = 30;
+const MAX_ACTIVE_CONNS_PER_IP = 20;
+const ROOM_FLOOD_WINDOW_MS = 10_000;
+const MAX_ROOM_OPS_PER_WINDOW = 40;
+
+const ipConnectHistory = new Map();
+const ipActiveCount = new Map();
 
 function getBackendInternalUrl() {
   return process.env.TYYOJ_BACKEND_INTERNAL_URL || 'http://127.0.0.1:8000';
@@ -9,6 +26,14 @@ function getBackendInternalUrl() {
 
 function getInternalSecret() {
   return process.env.TYYOJ_INTERNAL_BROADCAST_SECRET || 'tyyoj-internal-realtime-secret';
+}
+
+function getSocketIp(socket) {
+  const fwd = socket.handshake && socket.handshake.headers && socket.handshake.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim();
+  }
+  return (socket.handshake && socket.handshake.address) || '127.0.0.1';
 }
 
 function redactJudgeEntry(j) {
@@ -71,7 +96,7 @@ async function fetchAuthUser(token) {
 
 function canViewJudgeAdminTelemetry(user) {
   if (!user) return false;
-  if (user.is_staff || user.is_superuser) return true;
+  if (user.is_staff || user.is_superuser || (user.admin_tier && user.admin_tier !== 'none')) return true;
   if (Array.isArray(user.permissions)) {
     return user.permissions.includes('view_judge') || user.permissions.includes('manage_judges');
   }
@@ -141,15 +166,15 @@ function readJsonBody(req) {
 
 const server = http.createServer(async (req, res) => {
   if (req.url === '/health' || req.url === '/healthz') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.writeHead(200, { 'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff' });
     res.end(JSON.stringify({ status: 'ok', service: 'tyyoj-realtime' }));
     return;
   }
 
   if (req.method === 'POST' && req.url === '/internal/broadcast') {
-    const providedSecret = req.headers['x-tyyoj-internal-key'];
-    if (providedSecret !== getInternalSecret()) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
+    const providedSecret = String(req.headers['x-tyyoj-internal-key'] || '');
+    if (!constantTimeStrEq(providedSecret, getInternalSecret())) {
+      res.writeHead(403, { 'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff' });
       res.end(JSON.stringify({ error: 'Forbidden' }));
       return;
     }
@@ -158,7 +183,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const event = typeof body.event === 'string' ? body.event : '';
       if (!event) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.writeHead(400, { 'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff' });
         res.end(JSON.stringify({ error: 'Missing event name' }));
         return;
       }
@@ -168,16 +193,16 @@ const server = http.createServer(async (req, res) => {
         ? [body.room]
         : [];
       dispatchBroadcast(event, rooms, body.payload || {});
-      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.writeHead(200, { 'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff' });
       res.end(JSON.stringify({ status: 'ok' }));
     } catch (_) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.writeHead(400, { 'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff' });
       res.end(JSON.stringify({ error: 'Invalid broadcast payload' }));
     }
     return;
   }
 
-  res.writeHead(404, { 'Content-Type': 'application/json' });
+  res.writeHead(404, { 'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff' });
   res.end(JSON.stringify({ error: 'Not found' }));
 });
 
@@ -189,8 +214,55 @@ io = new Server(server, {
   },
 });
 
+// Per-IP connection throttling & active socket cap
+io.use((socket, next) => {
+  const ip = getSocketIp(socket);
+  const now = Date.now();
+  const active = ipActiveCount.get(ip) || 0;
+  if (active >= MAX_ACTIVE_CONNS_PER_IP) {
+    return next(new Error('Too many concurrent connections'));
+  }
+
+  const timestamps = (ipConnectHistory.get(ip) || []).filter((ts) => now - ts < CONNECT_WINDOW_MS);
+  if (timestamps.length >= MAX_CONNECTS_PER_IP) {
+    return next(new Error('Too many connection attempts'));
+  }
+  timestamps.push(now);
+  ipConnectHistory.set(ip, timestamps);
+  socket.data.clientIp = ip;
+  next();
+});
+
 io.on('connection', (socket) => {
+  const clientIp = socket.data.clientIp || getSocketIp(socket);
+  ipActiveCount.set(clientIp, (ipActiveCount.get(clientIp) || 0) + 1);
+  const roomOpTimestamps = [];
+
+  const allowRoomOp = () => {
+    const now = Date.now();
+    while (roomOpTimestamps.length > 0 && now - roomOpTimestamps[0] >= ROOM_FLOOD_WINDOW_MS) {
+      roomOpTimestamps.shift();
+    }
+    if (roomOpTimestamps.length >= MAX_ROOM_OPS_PER_WINDOW) {
+      socket.emit('error', {
+        code: 'RATE_LIMITED',
+        message: 'Too many requests. Please wait a moment before trying again.',
+      });
+      return false;
+    }
+    roomOpTimestamps.push(now);
+    return true;
+  };
+
+  socket.on('disconnect', () => {
+    const nextActive = Math.max(0, (ipActiveCount.get(clientIp) || 1) - 1);
+    if (nextActive === 0) ipActiveCount.delete(clientIp);
+    else ipActiveCount.set(clientIp, nextActive);
+  });
+
   socket.on('join_room', async (roomArg) => {
+    if (!allowRoomOp()) return;
+
     const isObj = roomArg && typeof roomArg === 'object';
     const room = typeof roomArg === 'string'
       ? roomArg.trim()
@@ -198,7 +270,7 @@ io.on('connection', (socket) => {
       ? roomArg.room.trim()
       : '';
 
-    if (!room) {
+    if (!room || room.length > 128) {
       socket.emit('error', { message: 'Invalid request. Please check your input and try again.' });
       return;
     }
@@ -253,6 +325,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('leave_room', (roomArg) => {
+    if (!allowRoomOp()) return;
     const room = typeof roomArg === 'string'
       ? roomArg.trim()
       : roomArg && typeof roomArg.room === 'string'
