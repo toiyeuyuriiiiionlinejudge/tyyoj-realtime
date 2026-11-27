@@ -1,7 +1,23 @@
+/**
+ * @file TYYOJ Real-Time Socket.IO Broadcast Server.
+ *
+ * Enforces per-IP connection rate limiting, JWT/bearer verification via the
+ * internal backend `/api/v2/auth/me` endpoint for privileged rooms, and strict
+ * public-vs-admin field redaction for live judge telemetry events.
+ */
+
 const http = require('http');
 const crypto = require('crypto');
 const { Server } = require('socket.io');
 
+/**
+ * Compares two strings in constant time using SHA-256 digests and length
+ * equality to prevent timing side-channel leaks.
+ *
+ * @param {string} a - Provided secret string.
+ * @param {string} b - Expected secret string.
+ * @returns {boolean} True when both inputs are strings with identical contents.
+ */
 function constantTimeStrEq(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
   const ha = crypto.createHash('sha256').update(a, 'utf8').digest();
@@ -20,14 +36,22 @@ const MAX_ROOM_OPS_PER_WINDOW = 40;
 const ipConnectHistory = new Map();
 const ipActiveCount = new Map();
 
+/** @returns {string} Internal base URL of the Rust API backend. */
 function getBackendInternalUrl() {
   return process.env.TYYOJ_BACKEND_INTERNAL_URL || 'http://127.0.0.1:8000';
 }
 
+/** @returns {string} Shared HMAC/bearer secret protecting `/internal/broadcast`. */
 function getInternalSecret() {
   return process.env.TYYOJ_INTERNAL_BROADCAST_SECRET || 'tyyoj-internal-realtime-secret';
 }
 
+/**
+ * Resolves the client IP address from reverse-proxy headers or the raw socket.
+ *
+ * @param {import('socket.io').Socket} socket - Connected Socket.IO client.
+ * @returns {string} Normalized client IPv4/IPv6 string.
+ */
 function getSocketIp(socket) {
   const fwd = socket.handshake && socket.handshake.headers && socket.handshake.headers['x-forwarded-for'];
   if (typeof fwd === 'string' && fwd.trim()) {
@@ -36,6 +60,13 @@ function getSocketIp(socket) {
   return (socket.handshake && socket.handshake.address) || '127.0.0.1';
 }
 
+/**
+ * Strips sensitive infrastructure fields from a single judge status record
+ * before emitting to unauthenticated or non-admin sockets.
+ *
+ * @param {Record<string, unknown>} j - Raw judge snapshot entry.
+ * @returns {{ name: string, online: boolean, languages: unknown[] }} Redacted entry.
+ */
 function redactJudgeEntry(j) {
   if (!j || typeof j !== 'object') {
     return { name: '', online: false, languages: [] };
@@ -47,6 +78,13 @@ function redactJudgeEntry(j) {
   };
 }
 
+/**
+ * Produces the public-safe view of a `judge_status_update` broadcast payload,
+ * omitting internal latency, CPU load, storage paths, and worker counts.
+ *
+ * @param {Record<string, unknown>} payload - Full telemetry payload from backend.
+ * @returns {Record<string, unknown>} Redacted payload safe for public broadcast.
+ */
 function redactJudgeStatusPayload(payload) {
   if (!payload || typeof payload !== 'object') {
     return { judges: [] };
@@ -72,6 +110,13 @@ function redactJudgeStatusPayload(payload) {
   return redacted;
 }
 
+/**
+ * Queries the backend `/api/v2/auth/me` endpoint with a short timeout to verify
+ * a socket client's bearer token and role claims.
+ *
+ * @param {string | null} token - Bearer token extracted from handshake or event payload.
+ * @returns {Promise<Record<string, unknown> | null>} Authenticated user object or `null`.
+ */
 async function fetchAuthUser(token) {
   if (!token || typeof token !== 'string') return null;
   const controller = new AbortController();
@@ -94,6 +139,13 @@ async function fetchAuthUser(token) {
   }
 }
 
+/**
+ * Checks whether an authenticated user may subscribe to raw judge infrastructure
+ * telemetry (`judge_status_admin`).
+ *
+ * @param {Record<string, unknown> | null} user - Authenticated user payload.
+ * @returns {boolean} True when authorized for privileged telemetry.
+ */
 function canViewJudgeAdminTelemetry(user) {
   if (!user) return false;
   if (user.is_staff || user.is_superuser || (user.admin_tier && user.admin_tier !== 'none')) return true;
@@ -103,6 +155,28 @@ function canViewJudgeAdminTelemetry(user) {
   return false;
 }
 
+/**
+ * Extracts a normalized room identifier from either a string or `{ room }` object.
+ *
+ * @param {unknown} roomArg - Socket event argument supplied by client.
+ * @returns {string} Trimmed room name or empty string.
+ */
+function extractRoomName(roomArg) {
+  if (typeof roomArg === 'string') return roomArg.trim();
+  if (roomArg && typeof roomArg === 'object' && typeof roomArg.room === 'string') {
+    return roomArg.room.trim();
+  }
+  return '';
+}
+
+/**
+ * Resolves a bearer token from an event object, Socket.IO auth handshake, or
+ * HTTP `Authorization` header.
+ *
+ * @param {import('socket.io').Socket} socket - Socket connection.
+ * @param {Record<string, unknown> | null} payloadObj - Optional event payload.
+ * @returns {string | null} Bearer token string when present.
+ */
 function extractToken(socket, payloadObj) {
   if (payloadObj && typeof payloadObj.token === 'string' && payloadObj.token.trim()) {
     return payloadObj.token.trim();
@@ -119,6 +193,14 @@ function extractToken(socket, payloadObj) {
 
 let io;
 
+/**
+ * Emits an internal backend event to Socket.IO target rooms, separating public
+ * redacted judge status snapshots from full admin telemetry.
+ *
+ * @param {string} event - Socket event name.
+ * @param {string[]} rooms - Destination room names (ignored for `judge_status_update`).
+ * @param {Record<string, unknown>} payload - Event JSON body.
+ */
 function dispatchBroadcast(event, rooms, payload) {
   if (!io || typeof event !== 'string' || !event.trim()) return;
 
@@ -139,6 +221,13 @@ function dispatchBroadcast(event, rooms, payload) {
   }
 }
 
+/**
+ * Reads and parses a bounded (<= 1 MiB) HTTP JSON request body.
+ *
+ * @param {import('http').IncomingMessage} req - Node HTTP request stream.
+ * @returns {Promise<Record<string, unknown>>} Parsed JSON object.
+ * @throws {Error} When the body exceeds 1 MiB or contains invalid JSON.
+ */
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     let raw = '';
@@ -264,11 +353,7 @@ io.on('connection', (socket) => {
     if (!allowRoomOp()) return;
 
     const isObj = roomArg && typeof roomArg === 'object';
-    const room = typeof roomArg === 'string'
-      ? roomArg.trim()
-      : isObj && typeof roomArg.room === 'string'
-      ? roomArg.room.trim()
-      : '';
+    const room = extractRoomName(roomArg);
 
     if (!room || room.length > 128) {
       socket.emit('error', { message: 'Invalid request. Please check your input and try again.' });
@@ -326,11 +411,7 @@ io.on('connection', (socket) => {
 
   socket.on('leave_room', (roomArg) => {
     if (!allowRoomOp()) return;
-    const room = typeof roomArg === 'string'
-      ? roomArg.trim()
-      : roomArg && typeof roomArg.room === 'string'
-      ? roomArg.room.trim()
-      : '';
+    const room = extractRoomName(roomArg);
     if (room) {
       socket.leave(room);
     }

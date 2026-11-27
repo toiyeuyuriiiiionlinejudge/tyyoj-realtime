@@ -1,3 +1,7 @@
+/**
+ * @file Integration tests for Socket.IO room authorization and judge status redaction.
+ */
+
 const assert = require('assert');
 const http = require('http');
 const { io: Client } = require('socket.io-client');
@@ -25,6 +29,7 @@ const authMockServer = http.createServer((req, res) => {
   res.end(JSON.stringify({ error: 'Unauthorized' }));
 });
 
+/** Runs the Socket.IO room ACL and payload redaction verification suite. */
 async function run() {
   process.env.TYYOJ_BACKEND_INTERNAL_URL = `http://127.0.0.1:${AUTH_MOCK_PORT}`;
 
