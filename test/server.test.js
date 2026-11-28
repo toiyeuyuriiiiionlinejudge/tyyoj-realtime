@@ -36,6 +36,15 @@ async function run() {
   await new Promise((resolve) => authMockServer.listen(AUTH_MOCK_PORT, '127.0.0.1', resolve));
   await new Promise((resolve) => server.listen(TEST_PORT, '127.0.0.1', resolve));
 
+  // 0. Verify /health reports a valid Socket.IO adapter mode.
+  const healthRes = await fetch(`http://127.0.0.1:${TEST_PORT}/health`);
+  assert.strictEqual(healthRes.status, 200);
+  const health = await healthRes.json();
+  assert.ok(
+    health.redis_adapter === 'connected' || health.redis_adapter === 'memory',
+    `Unexpected redis_adapter value: ${health.redis_adapter}`,
+  );
+
   const guest = Client(`http://127.0.0.1:${TEST_PORT}`, {
     path: '/socket.io/',
     transports: ['websocket'],

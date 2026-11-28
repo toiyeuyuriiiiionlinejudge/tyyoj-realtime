@@ -9,6 +9,8 @@
 const http = require('http');
 const crypto = require('crypto');
 const { Server } = require('socket.io');
+const { createAdapter } = require('@socket.io/redis-adapter');
+const { createClient } = require('redis');
 
 /**
  * Compares two strings in constant time using SHA-256 digests and length
@@ -38,9 +40,196 @@ const MAX_CONNECTS_PER_IP = 30;
 const MAX_ACTIVE_CONNS_PER_IP = 20;
 const ROOM_FLOOD_WINDOW_MS = 10_000;
 const MAX_ROOM_OPS_PER_WINDOW = 40;
+const REDIS_CONNECT_TIMEOUT_MS = 1_000;
+const REDIS_MAX_RECONNECT_ATTEMPTS = 3;
 
 const ipConnectHistory = new Map();
 const ipActiveCount = new Map();
+let lastIpHistoryPruneAt = 0;
+
+/** @type {'connected' | 'memory'} Active Socket.IO adapter transport mode. */
+let redisAdapterStatus = 'memory';
+/** @type {import('redis').RedisClientType | null} Redis client used for publishing. */
+let redisPubClient = null;
+/** @type {import('redis').RedisClientType | null} Redis client used for subscriptions. */
+let redisSubClient = null;
+/** @type {Promise<void> | null} Cached shutdown promise for idempotent Redis teardown. */
+let redisClosePromise = null;
+
+/**
+ * Parses `TYYOJ_CORS_ORIGIN` (comma-separated) into allowed Socket.IO CORS origins,
+ * defaulting to `'*'` when unset.
+ *
+ * @returns {string | string[]} Socket.IO CORS `origin` option.
+ */
+function getCorsOrigin() {
+  const raw = process.env.TYYOJ_CORS_ORIGIN;
+  if (!raw || !raw.trim()) return '*';
+  const origins = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (origins.length === 0 || origins.includes('*')) return '*';
+  return origins;
+}
+
+/**
+ * Resolves the optional Redis connection URL from `TYYOJ_REDIS_URL` (preferred)
+ * or the generic `REDIS_URL` fallback.
+ *
+ * @returns {string} Trimmed Redis URL, or an empty string when neither is set.
+ */
+function getRedisUrl() {
+  const raw = process.env.TYYOJ_REDIS_URL || process.env.REDIS_URL;
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+/**
+ * Builds a Redis client with a short connect timeout, bounded reconnect attempts,
+ * and a mandatory `error` listener so an unavailable Redis never crashes the process.
+ *
+ * @param {string} url - Redis connection URL.
+ * @returns {import('redis').RedisClientType} Unconnected Redis client.
+ */
+function createRedisClient(url) {
+  const client = createClient({
+    url,
+    socket: {
+      connectTimeout: REDIS_CONNECT_TIMEOUT_MS,
+      reconnectStrategy: (retries) =>
+        retries >= REDIS_MAX_RECONNECT_ATTEMPTS
+          ? new Error(`Redis reconnect limit reached after ${retries} attempts`)
+          : 100,
+    },
+  });
+  let hasWarned = false;
+  client.on('error', (err) => {
+    if (hasWarned) return;
+    hasWarned = true;
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn(`[tyyoj-realtime] Redis client warning: ${message}`);
+  });
+  return client;
+}
+
+/**
+ * Closes a Redis client without throwing when it was never opened or already closed.
+ *
+ * @param {import('redis').RedisClientType | null} client - Redis client to close.
+ * @returns {Promise<void>} Resolves once the client is closed or discarded.
+ */
+async function closeRedisClient(client) {
+  if (!client) return;
+  try {
+    if (client.isOpen) {
+      await client.quit();
+    } else {
+      client.destroy();
+    }
+  } catch (_) {
+    try {
+      client.destroy();
+    } catch (_) {
+      // Client was already destroyed by a concurrent shutdown path.
+    }
+  }
+}
+
+/**
+ * Idempotently closes the Redis pub/sub clients and restores the in-memory
+ * adapter status used by `GET /health`.
+ *
+ * @returns {Promise<void>} Resolves once both Redis clients are closed.
+ */
+function closeRedisAdapter() {
+  if (redisClosePromise) return redisClosePromise;
+  const pubClient = redisPubClient;
+  const subClient = redisSubClient;
+  redisPubClient = null;
+  redisSubClient = null;
+  redisAdapterStatus = 'memory';
+  redisClosePromise = Promise.all([
+    closeRedisClient(pubClient),
+    closeRedisClient(subClient),
+  ]).then(() => undefined);
+  return redisClosePromise;
+}
+
+/**
+ * Initializes the optional Redis pub/sub adapter when `REDIS_URL` or
+ * `TYYOJ_REDIS_URL` is explicitly configured. Connection failures are logged as
+ * warnings and leave the default in-memory adapter in place, so isolated tests and
+ * Redis-less deployments keep working without crashing.
+ *
+ * @param {import('socket.io').Server} socketServer - Socket.IO server instance.
+ * @returns {Promise<boolean>} True when the Redis adapter was attached.
+ */
+async function initRedisAdapter(socketServer) {
+  const url = getRedisUrl();
+  if (!url) return false;
+
+  let pubClient = null;
+  let subClient = null;
+
+  try {
+    pubClient = createRedisClient(url);
+    subClient = createRedisClient(url);
+    await Promise.all([pubClient.connect(), subClient.connect()]);
+    socketServer.adapter(createAdapter(pubClient, subClient));
+    redisPubClient = pubClient;
+    redisSubClient = subClient;
+    redisAdapterStatus = 'connected';
+    console.log('[tyyoj-realtime] Redis adapter connected; multi-replica pub/sub enabled.');
+    return true;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn(
+      `[tyyoj-realtime] Redis adapter unavailable (${message}); continuing with the in-memory adapter.`,
+    );
+    await Promise.all([closeRedisClient(pubClient), closeRedisClient(subClient)]);
+    return false;
+  }
+}
+
+/**
+ * Removes expired connection timestamps and empty IP keys from `ipConnectHistory`
+ * so long-lived processes do not accumulate stale IP entries.
+ *
+ * @param {number} now - Current epoch timestamp in milliseconds.
+ */
+function pruneIpConnectHistory(now) {
+  lastIpHistoryPruneAt = now;
+  for (const [entryIp, entries] of ipConnectHistory.entries()) {
+    const fresh = entries.filter((ts) => now - ts < CONNECT_WINDOW_MS);
+    if (fresh.length === 0) {
+      ipConnectHistory.delete(entryIp);
+    } else if (fresh.length !== entries.length) {
+      ipConnectHistory.set(entryIp, fresh);
+    }
+  }
+}
+
+/**
+ * Enforces per-IP sliding-window connection limits while opportunistically pruning
+ * expired history buckets across inactive IP keys.
+ *
+ * @param {string} ip - Normalized client IP address.
+ * @param {number} [now=Date.now()] - Current epoch timestamp in milliseconds.
+ * @returns {boolean} True when the connection attempt is allowed.
+ */
+function checkIpConnectionRate(ip, now = Date.now()) {
+  if (now - lastIpHistoryPruneAt >= CONNECT_WINDOW_MS || ipConnectHistory.size > 4096) {
+    pruneIpConnectHistory(now);
+  }
+  const timestamps = (ipConnectHistory.get(ip) || []).filter((ts) => now - ts < CONNECT_WINDOW_MS);
+  if (timestamps.length >= MAX_CONNECTS_PER_IP) {
+    ipConnectHistory.set(ip, timestamps);
+    return false;
+  }
+  timestamps.push(now);
+  ipConnectHistory.set(ip, timestamps);
+  return true;
+}
 
 /** @returns {string} Internal base URL of the Rust API backend. */
 function getBackendInternalUrl() {
@@ -262,7 +451,14 @@ function readJsonBody(req) {
 const server = http.createServer(async (req, res) => {
   if (req.url === '/health' || req.url === '/healthz') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff' });
-    res.end(JSON.stringify({ status: 'ok', service: 'tyyoj-realtime', environment: TYYOJ_ENV }));
+    res.end(
+      JSON.stringify({
+        status: 'ok',
+        service: 'tyyoj-realtime',
+        environment: TYYOJ_ENV,
+        redis_adapter: redisAdapterStatus,
+      }),
+    );
     return;
   }
 
@@ -304,7 +500,7 @@ const server = http.createServer(async (req, res) => {
 io = new Server(server, {
   path: '/socket.io/',
   cors: {
-    origin: '*',
+    origin: getCorsOrigin(),
     methods: ['GET', 'POST'],
   },
 });
@@ -312,18 +508,14 @@ io = new Server(server, {
 // Per-IP connection throttling & active socket cap
 io.use((socket, next) => {
   const ip = getSocketIp(socket);
-  const now = Date.now();
   const active = ipActiveCount.get(ip) || 0;
   if (active >= MAX_ACTIVE_CONNS_PER_IP) {
     return next(new Error('Too many concurrent connections'));
   }
 
-  const timestamps = (ipConnectHistory.get(ip) || []).filter((ts) => now - ts < CONNECT_WINDOW_MS);
-  if (timestamps.length >= MAX_CONNECTS_PER_IP) {
+  if (!checkIpConnectionRate(ip)) {
     return next(new Error('Too many connection attempts'));
   }
-  timestamps.push(now);
-  ipConnectHistory.set(ip, timestamps);
   socket.data.clientIp = ip;
   next();
 });
@@ -424,10 +616,37 @@ io.on('connection', (socket) => {
   });
 });
 
+// Optional Redis adapter: only attempted when an explicit Redis URL is configured.
+initRedisAdapter(io).catch((err) => {
+  const message = err instanceof Error ? err.message : String(err);
+  console.warn(`[tyyoj-realtime] Redis adapter initialization warning: ${message}`);
+});
+
+server.on('close', () => {
+  void closeRedisAdapter();
+});
+
 if (require.main === module) {
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`TYYOJ Real-time Socket.IO server listening on port ${PORT}`);
   });
+
+  /**
+   * Closes Socket.IO connections, the HTTP server, and Redis clients on termination
+   * signals before exiting.
+   *
+   * @param {string} signal - Received POSIX signal name.
+   * @returns {void}
+   */
+  const shutdown = (signal) => {
+    console.log(`[tyyoj-realtime] Received ${signal}; shutting down gracefully.`);
+    io.close(() => {
+      closeRedisAdapter().finally(() => process.exit(0));
+    });
+  };
+
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 module.exports = { server, io, redactJudgeStatusPayload };
