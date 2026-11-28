@@ -26,6 +26,12 @@ function constantTimeStrEq(a, b) {
 }
 
 const PORT = Number(process.env.PORT || 3000);
+const RAW_TYYOJ_ENV = String(process.env.TYYOJ_ENV || process.env.TYYOJ_ENVIRONMENT || 'development').trim().toLowerCase();
+const TYYOJ_ENV = ['production', 'test', 'development'].includes(RAW_TYYOJ_ENV)
+  ? RAW_TYYOJ_ENV
+  : RAW_TYYOJ_ENV === 'prod'
+    ? 'production'
+    : 'development';
 
 const CONNECT_WINDOW_MS = 60_000;
 const MAX_CONNECTS_PER_IP = 30;
@@ -256,7 +262,7 @@ function readJsonBody(req) {
 const server = http.createServer(async (req, res) => {
   if (req.url === '/health' || req.url === '/healthz') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff' });
-    res.end(JSON.stringify({ status: 'ok', service: 'tyyoj-realtime' }));
+    res.end(JSON.stringify({ status: 'ok', service: 'tyyoj-realtime', environment: TYYOJ_ENV }));
     return;
   }
 
