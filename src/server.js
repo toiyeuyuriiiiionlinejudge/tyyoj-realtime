@@ -482,10 +482,21 @@ function normalizeSubmissionPayload(payload) {
         : rawVerdict
       : null;
   const subId = payload.submission_id ?? payload.id ?? null;
+  const publicId = typeof payload.public_id === 'string' ? payload.public_id : '';
+  const shortId =
+    typeof payload.short_id === 'string' && payload.short_id
+      ? payload.short_id
+      : publicId
+      ? publicId.slice(0, 7)
+      : '';
   return {
     ...payload,
     id: payload.id ?? subId,
     submission_id: subId,
+    public_id: publicId || undefined,
+    short_id: shortId || undefined,
+    problem: payload.problem ?? payload.problem_code,
+    problem_code: payload.problem_code ?? payload.problem,
     status: payload.status ?? (rawVerdict === 'QU' ? 'queued' : 'done'),
     result: payload.result !== undefined ? payload.result : fallbackResult,
     current_case: Number(payload.current_case ?? 0),
