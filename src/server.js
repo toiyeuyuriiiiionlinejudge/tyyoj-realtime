@@ -342,18 +342,7 @@ async function fetchAuthUser(token) {
  * @returns {boolean} True when authorized for privileged telemetry.
  */
 function canViewJudgeAdminTelemetry(user) {
-  if (!user) return false;
-  if (user.is_superuser || user.admin_tier === 'owner' || user.admin_tier === 'super_admin') {
-    return true;
-  }
-  if (Array.isArray(user.permissions)) {
-    return (
-      user.permissions.includes('view_judge') ||
-      user.permissions.includes('manage_judges') ||
-      user.permissions.includes('change_judge')
-    );
-  }
-  return false;
+  return isGlobalRealtimeAdmin(user);
 }
 
 function isGlobalRealtimeAdmin(user) {

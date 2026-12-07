@@ -206,6 +206,7 @@ async function run() {
       payload: {
         judges: [
           {
+            id: 1,
             name: 'tyyoj-judge-1',
             online: true,
             languages: ['cpp', 'python3'],
@@ -216,6 +217,13 @@ async function run() {
             description: 'Internal Linux Node',
             is_blocked: false,
             start_time: '2026-01-01T00:00:00Z',
+            auto_start: false,
+            container_name: 'tyyoj-judge-prod',
+            auto_start_disabled_by_crash: true,
+            last_auto_start_at: '2026-01-01T00:01:00Z',
+            last_crash_at: '2026-01-01T00:02:00Z',
+            last_crash_reason: 'Container exited with code 137 (OOMKilled)',
+            last_crash_error_id: 'ERR-20260101-DEAD01',
           },
         ],
         changed_judge: 'tyyoj-judge-1',
@@ -233,7 +241,23 @@ async function run() {
   assert.strictEqual(pubMsg.judges[0].name, 'tyyoj-judge-1');
   assert.strictEqual(pubMsg.judges[0].online, true);
   assert.deepStrictEqual(pubMsg.judges[0].languages, ['cpp', 'python3']);
-  for (const sensitiveKey of ['ping_ms', 'load', 'storage_roots', 'grading_slots', 'description', 'start_time', 'is_blocked']) {
+  for (const sensitiveKey of [
+    'id',
+    'ping_ms',
+    'load',
+    'storage_roots',
+    'grading_slots',
+    'description',
+    'start_time',
+    'is_blocked',
+    'auto_start',
+    'container_name',
+    'auto_start_disabled_by_crash',
+    'last_auto_start_at',
+    'last_crash_at',
+    'last_crash_reason',
+    'last_crash_error_id',
+  ]) {
     assert.strictEqual(pubMsg[sensitiveKey], undefined, `Public payload leaked top-level ${sensitiveKey}`);
     assert.strictEqual(pubMsg.judges[0][sensitiveKey], undefined, `Public judge leaked ${sensitiveKey}`);
   }
@@ -242,6 +266,9 @@ async function run() {
   assert.strictEqual(admMsg.judges[0].load, 0.42);
   assert.strictEqual(admMsg.judges[0].storage_roots, '/var/problems');
   assert.strictEqual(admMsg.judges[0].grading_slots, 4);
+  assert.strictEqual(admMsg.judges[0].container_name, 'tyyoj-judge-prod');
+  assert.strictEqual(admMsg.judges[0].auto_start_disabled_by_crash, true);
+  assert.strictEqual(admMsg.judges[0].last_crash_error_id, 'ERR-20260101-DEAD01');
 
   // 5. Verify staff without permissions cannot join judge_status_admin, admin, or user:2; user:2 works for user 2 only
   await new Promise((resolve, reject) => {
