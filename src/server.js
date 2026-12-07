@@ -497,6 +497,17 @@ function normalizeSubmissionPayload(payload) {
     short_id: shortId || undefined,
     problem: payload.problem ?? payload.problem_code,
     problem_code: payload.problem_code ?? payload.problem,
+    grading_phase:
+      typeof payload.grading_phase === 'string' && payload.grading_phase.trim()
+        ? payload.grading_phase.trim()
+        : 'full',
+    pretest_passed:
+      typeof payload.pretest_passed === 'boolean' ? payload.pretest_passed : null,
+    include_pretest_points:
+      typeof payload.include_pretest_points === 'boolean'
+        ? payload.include_pretest_points
+        : true,
+    is_virtual: Boolean(payload.is_virtual),
     status: payload.status ?? (rawVerdict === 'QU' ? 'queued' : 'done'),
     result: payload.result !== undefined ? payload.result : fallbackResult,
     current_case: Number(payload.current_case ?? 0),
