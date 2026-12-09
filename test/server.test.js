@@ -636,6 +636,71 @@ async function run() {
     regularUser.emit('join_room', { room: `pvp:match:${PVP_MATCH_UUID}`, token: 'user-valid-token' });
   });
 
+  // Verify PvP Ready-Check & Match-Found broadcasts on pvp:user:<id>
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for PvP ready-check events')), 5000);
+    const seen = new Set();
+    const expected = [
+      'pvp_ready_check_created',
+      'pvp_ready_check_update',
+      'pvp_ready_check_cancelled',
+      'pvp_match_found',
+    ];
+    for (const ev of expected) {
+      regularUser.once(ev, (payload) => {
+        if (payload && payload.ready_check_id === 'rc-test-1' || payload && payload.match_id === PVP_MATCH_UUID) {
+          seen.add(ev);
+          if (seen.size === expected.length) {
+            clearTimeout(timer);
+            resolve();
+          }
+        }
+      });
+    }
+    regularUser.once('joined', (msg) => {
+      if (msg.room !== 'pvp:user:2') return;
+      Promise.all([
+        fetch(`http://127.0.0.1:${TEST_PORT}/internal/broadcast`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-tyyoj-internal-key': SECRET },
+          body: JSON.stringify({
+            event: 'pvp_ready_check_created',
+            rooms: ['pvp:user:2'],
+            payload: { ready_check_id: 'rc-test-1', status: 'pending', ready_count: 0 },
+          }),
+        }),
+        fetch(`http://127.0.0.1:${TEST_PORT}/internal/broadcast`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-tyyoj-internal-key': SECRET },
+          body: JSON.stringify({
+            event: 'pvp_ready_check_update',
+            rooms: ['pvp:user:2'],
+            payload: { ready_check_id: 'rc-test-1', status: 'pending', ready_count: 1 },
+          }),
+        }),
+        fetch(`http://127.0.0.1:${TEST_PORT}/internal/broadcast`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-tyyoj-internal-key': SECRET },
+          body: JSON.stringify({
+            event: 'pvp_ready_check_cancelled',
+            rooms: ['pvp:user:2'],
+            payload: { ready_check_id: 'rc-test-1', status: 'cancelled', reason: 'opponent_declined' },
+          }),
+        }),
+        fetch(`http://127.0.0.1:${TEST_PORT}/internal/broadcast`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-tyyoj-internal-key': SECRET },
+          body: JSON.stringify({
+            event: 'pvp_match_found',
+            rooms: ['pvp:user:2'],
+            payload: { match_id: PVP_MATCH_UUID, mode: '1v1' },
+          }),
+        }),
+      ]).catch(reject);
+    });
+    regularUser.emit('join_room', { room: 'pvp:user:2', token: 'user-valid-token' });
+  });
+
   // Abrupt socket disconnect must notify backend presence='left'
   regularUser.disconnect();
   await new Promise((r) => setTimeout(r, 350));
