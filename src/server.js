@@ -390,6 +390,65 @@ async function canViewContestAdminRoom(token, contestId) {
   }
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Verifies against backend that the caller token belongs to an authorized participant of `matchId`.
+ */
+async function canAccessPvpMatchRoom(token, matchId) {
+  if (typeof token !== 'string' || !token.trim() || typeof matchId !== 'string' || !UUID_RE.test(matchId)) {
+    return false;
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 2500);
+  try {
+    const res = await fetch(`${getBackendInternalUrl()}/api/v2/pvp/match/${matchId}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token.trim()}`,
+      },
+      signal: controller.signal,
+    });
+    return res.ok;
+  } catch (_) {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/**
+ * Notifies backend of participant departure if no other socket for `userId` remains in `pvp:match:<matchId>`.
+ */
+async function notifyPvpPresenceLeftIfLastSocket(matchId, token, userId) {
+  if (!token || !userId || !UUID_RE.test(matchId) || !io) return;
+  try {
+    const sockets = await io.in(`pvp:match:${matchId}`).fetchSockets();
+    const stillHere = sockets.some((s) => s.data?.user && String(s.data.user.id) === String(userId));
+    if (stillHere) return;
+  } catch (_) {
+    // Fallback: notify backend best-effort
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 2000);
+  try {
+    await fetch(`${getBackendInternalUrl()}/api/v2/pvp/match/${matchId}/presence`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token.trim()}`,
+      },
+      body: JSON.stringify({ state: 'left' }),
+      signal: controller.signal,
+    });
+  } catch (_) {
+    // Best-effort presence notification on abrupt socket disconnect
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 /**
  * Extracts a normalized room identifier from either a string or `{ room }` object.
  *
@@ -680,6 +739,17 @@ io.on('connection', (socket) => {
     const nextActive = Math.max(0, (ipActiveCount.get(clientIp) || 1) - 1);
     if (nextActive === 0) ipActiveCount.delete(clientIp);
     else ipActiveCount.set(clientIp, nextActive);
+
+    const joinedPvp = socket.data.pvpMatchIds;
+    const tok = socket.data.token;
+    const uid = socket.data.user?.id;
+    if (joinedPvp && joinedPvp.size > 0 && tok && uid) {
+      for (const matchId of joinedPvp) {
+        socket.leave(`pvp:match:${matchId}`);
+        void notifyPvpPresenceLeftIfLastSocket(matchId, tok, uid);
+      }
+      joinedPvp.clear();
+    }
   });
 
   socket.on('join_room', async (roomArg) => {
@@ -737,8 +807,9 @@ io.on('connection', (socket) => {
       return;
     }
 
-    if (room.startsWith('user:')) {
-      const targetId = room.slice('user:'.length).trim();
+    if (room.startsWith('user:') || room.startsWith('pvp:user:')) {
+      const prefix = room.startsWith('pvp:user:') ? 'pvp:user:' : 'user:';
+      const targetId = room.slice(prefix.length).trim();
       const user = await resolveSocketUser();
       if (
         !/^\d+$/.test(targetId) ||
@@ -752,6 +823,28 @@ io.on('connection', (socket) => {
         });
         return;
       }
+      socket.join(room);
+      socket.emit('joined', { room, success: true });
+      return;
+    }
+
+    if (room.startsWith('pvp:match:')) {
+      const matchId = room.slice('pvp:match:'.length).trim();
+      const token = extractToken(socket, isObj ? roomArg : null);
+      const user = await resolveSocketUser();
+      const allowed = user && token ? await canAccessPvpMatchRoom(token, matchId) : false;
+      if (!allowed) {
+        socket.emit('error', {
+          room,
+          code: 'FORBIDDEN',
+          message: 'Match participant privileges required for pvp:match room.',
+        });
+        return;
+      }
+      if (!socket.data.pvpMatchIds) {
+        socket.data.pvpMatchIds = new Set();
+      }
+      socket.data.pvpMatchIds.add(matchId);
       socket.join(room);
       socket.emit('joined', { room, success: true });
       return;
@@ -800,6 +893,15 @@ io.on('connection', (socket) => {
     const room = extractRoomName(roomArg);
     if (room) {
       socket.leave(room);
+      if (room.startsWith('pvp:match:')) {
+        const matchId = room.slice('pvp:match:'.length).trim();
+        if (socket.data.pvpMatchIds) {
+          socket.data.pvpMatchIds.delete(matchId);
+        }
+        if (socket.data.token && socket.data.user?.id) {
+          void notifyPvpPresenceLeftIfLastSocket(matchId, socket.data.token, socket.data.user.id);
+        }
+      }
     }
   });
 });

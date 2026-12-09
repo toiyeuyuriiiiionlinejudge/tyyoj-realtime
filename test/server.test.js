@@ -11,6 +11,9 @@ const TEST_PORT = 3999;
 const AUTH_MOCK_PORT = 3998;
 const SECRET = process.env.TYYOJ_INTERNAL_BROADCAST_SECRET || 'tyyoj-internal-realtime-secret';
 
+const PVP_MATCH_UUID = '11111111-2222-4333-8444-555555555555';
+const pvpPresenceEvents = [];
+
 const authMockServer = http.createServer((req, res) => {
   const auth = req.headers.authorization || '';
   if (req.url === '/api/v2/auth/me') {
@@ -75,6 +78,26 @@ const authMockServer = http.createServer((req, res) => {
       res.end(JSON.stringify({ allowed: false }));
       return;
     }
+  }
+  if (req.method === 'GET' && req.url === `/api/v2/pvp/match/${PVP_MATCH_UUID}`) {
+    if (auth === 'Bearer user-valid-token' || auth === 'Bearer organizer-valid-token') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'success', data: { match: { id: PVP_MATCH_UUID } } }));
+      return;
+    }
+    res.writeHead(403, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Forbidden' }));
+    return;
+  }
+  if (req.method === 'POST' && req.url === `/api/v2/pvp/match/${PVP_MATCH_UUID}/presence`) {
+    let raw = '';
+    req.on('data', (c) => { raw += c.toString('utf8'); });
+    req.on('end', () => {
+      pvpPresenceEvents.push({ auth, body: raw });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'success' }));
+    });
+    return;
   }
   res.writeHead(401, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({ error: 'Unauthorized' }));
@@ -555,8 +578,73 @@ async function run() {
   assert.strictEqual(doneMsg.memory_kb, 4096);
   assert.strictEqual(doneMsg.compile_error, '');
 
-  guest.disconnect();
+  // Verify PvP user & match room ACL + disconnect presence webhook
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for PvP room ACL checks')), 5000);
+    let errorsSeen = 0;
+    const checkDone = () => {
+      if (errorsSeen >= 2) {
+        clearTimeout(timer);
+        resolve();
+      }
+    };
+    const onErr = (err) => {
+      if (err && err.code === 'FORBIDDEN') {
+        errorsSeen += 1;
+        checkDone();
+      }
+    };
+    guest.once('error', onErr);
+    staffNoPerms.once('error', onErr);
+    guest.emit('join_room', 'pvp:user:2');
+    staffNoPerms.emit('join_room', `pvp:match:${PVP_MATCH_UUID}`);
+  });
+
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for PvP participant join & broadcast')), 5000);
+    let gotJoin = false;
+    let gotEvent = false;
+    const maybeResolve = () => {
+      if (gotJoin && gotEvent) {
+        clearTimeout(timer);
+        resolve();
+      }
+    };
+    regularUser.once('joined', (msg) => {
+      if (msg.room === `pvp:match:${PVP_MATCH_UUID}`) {
+        gotJoin = true;
+        fetch(`http://127.0.0.1:${TEST_PORT}/internal/broadcast`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-tyyoj-internal-key': SECRET,
+          },
+          body: JSON.stringify({
+            event: 'pvp_match_update',
+            rooms: [`pvp:match:${PVP_MATCH_UUID}`],
+            payload: { match_id: PVP_MATCH_UUID, status: 'active' },
+          }),
+        }).catch(reject);
+      }
+    });
+    regularUser.once('pvp_match_update', (pl) => {
+      if (pl && pl.match_id === PVP_MATCH_UUID) {
+        gotEvent = true;
+        maybeResolve();
+      }
+    });
+    regularUser.emit('join_room', { room: `pvp:match:${PVP_MATCH_UUID}`, token: 'user-valid-token' });
+  });
+
+  // Abrupt socket disconnect must notify backend presence='left'
   regularUser.disconnect();
+  await new Promise((r) => setTimeout(r, 350));
+  assert.ok(
+    pvpPresenceEvents.some((ev) => ev.auth === 'Bearer user-valid-token' && ev.body.includes('left')),
+    'Expected abrupt PvP socket disconnect to notify backend presence left'
+  );
+
+  guest.disconnect();
   staffNoPerms.disconnect();
   organizer.disconnect();
   adminUser.disconnect();
