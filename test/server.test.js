@@ -12,6 +12,7 @@ const AUTH_MOCK_PORT = 3998;
 const SECRET = process.env.TYYOJ_INTERNAL_BROADCAST_SECRET || 'tyyoj-internal-realtime-secret';
 
 const PVP_MATCH_UUID = '11111111-2222-4333-8444-555555555555';
+const CHAT_CHANNEL_UUID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 const pvpPresenceEvents = [];
 
 const authMockServer = http.createServer((req, res) => {
@@ -97,6 +98,16 @@ const authMockServer = http.createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ status: 'success' }));
     });
+    return;
+  }
+  if (req.method === 'GET' && req.url && req.url.startsWith('/api/v2/chat/channels/access')) {
+    if (req.url.includes(CHAT_CHANNEL_UUID) && (auth === 'Bearer user-valid-token' || auth === 'Bearer organizer-valid-token')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'success', allowed: true }));
+      return;
+    }
+    res.writeHead(403, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ code: 'CHAT_LOCKED_IN_PVP', error: 'Chat locked during active PvP match' }));
     return;
   }
   res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -699,6 +710,102 @@ async function run() {
       ]).catch(reject);
     });
     regularUser.emit('join_room', { room: 'pvp:user:2', token: 'user-valid-token' });
+  });
+
+  // Verify chat:channel & chat:user ACL + real-time chat events + presence room
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for chat room ACL & broadcasts')), 5000);
+    let errSeen = 0;
+    const onDenied = (err) => {
+      if (err && (err.code === 'FORBIDDEN' || err.code === 'CHAT_LOCKED_IN_PVP')) {
+        errSeen += 1;
+        if (errSeen >= 2) {
+          organizer.emit('join_room', { room: `chat:channel:${CHAT_CHANNEL_UUID}`, token: 'organizer-valid-token' });
+        }
+      }
+    };
+    guest.once('error', onDenied);
+    staffNoPerms.once('error', onDenied);
+
+    let gotMsg = false;
+    let gotTyping = false;
+    let gotReaction = false;
+    let gotReceipt = false;
+    const checkAll = () => {
+      if (gotMsg && gotTyping && gotReaction && gotReceipt) {
+        clearTimeout(timer);
+        resolve();
+      }
+    };
+    organizer.once('chat_message_created', (pl) => {
+      if (pl && pl.channel_id === CHAT_CHANNEL_UUID && pl.message?.id === 101) {
+        gotMsg = true;
+        checkAll();
+      }
+    });
+    organizer.once('chat_typing', (pl) => {
+      if (pl && pl.channel_id === CHAT_CHANNEL_UUID && pl.user_id === 2) {
+        gotTyping = true;
+        checkAll();
+      }
+    });
+    organizer.once('chat_reaction_updated', (pl) => {
+      if (pl && pl.channel_id === CHAT_CHANNEL_UUID && pl.message_id === 101) {
+        gotReaction = true;
+        checkAll();
+      }
+    });
+    organizer.once('chat_read_receipt', (pl) => {
+      if (pl && pl.channel_id === CHAT_CHANNEL_UUID && pl.last_read_message_id === 101) {
+        gotReceipt = true;
+        checkAll();
+      }
+    });
+
+    organizer.on('joined', (msg) => {
+      if (msg.room !== `chat:channel:${CHAT_CHANNEL_UUID}`) return;
+      Promise.all([
+        fetch(`http://127.0.0.1:${TEST_PORT}/internal/broadcast`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-tyyoj-internal-key': SECRET },
+          body: JSON.stringify({
+            event: 'chat_message_created',
+            rooms: [`chat:channel:${CHAT_CHANNEL_UUID}`],
+            payload: { channel_id: CHAT_CHANNEL_UUID, message: { id: 101, content: 'hi' } },
+          }),
+        }),
+        fetch(`http://127.0.0.1:${TEST_PORT}/internal/broadcast`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-tyyoj-internal-key': SECRET },
+          body: JSON.stringify({
+            event: 'chat_typing',
+            rooms: [`chat:channel:${CHAT_CHANNEL_UUID}`],
+            payload: { channel_id: CHAT_CHANNEL_UUID, user_id: 2, username: 'contestant' },
+          }),
+        }),
+        fetch(`http://127.0.0.1:${TEST_PORT}/internal/broadcast`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-tyyoj-internal-key': SECRET },
+          body: JSON.stringify({
+            event: 'chat_reaction_updated',
+            rooms: [`chat:channel:${CHAT_CHANNEL_UUID}`],
+            payload: { channel_id: CHAT_CHANNEL_UUID, message_id: 101, reactions: [{ emoji: '👍', count: 1 }] },
+          }),
+        }),
+        fetch(`http://127.0.0.1:${TEST_PORT}/internal/broadcast`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-tyyoj-internal-key': SECRET },
+          body: JSON.stringify({
+            event: 'chat_read_receipt',
+            rooms: [`chat:channel:${CHAT_CHANNEL_UUID}`],
+            payload: { channel_id: CHAT_CHANNEL_UUID, user_id: 2, last_read_message_id: 101 },
+          }),
+        }),
+      ]).catch(reject);
+    });
+
+    guest.emit('join_room', 'chat:user:2');
+    staffNoPerms.emit('join_room', `chat:channel:${CHAT_CHANNEL_UUID}`);
   });
 
   // Abrupt socket disconnect must notify backend presence='left'

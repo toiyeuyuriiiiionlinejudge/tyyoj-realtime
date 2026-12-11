@@ -391,6 +391,84 @@ async function canViewContestAdminRoom(token, contestId) {
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ONLINE_PRESENCE_TTL_MS = 90_000;
+const onlineUserSocketCounts = new Map();
+
+/**
+ * Verifies with the backend `/api/v2/chat/channels/access` endpoint whether caller `token`
+ * may subscribe to `chat:channel:<channelId>` (enforcing membership AND PvP/Contest locks).
+ */
+async function canAccessChatChannelRoom(token, channelId) {
+  if (typeof token !== 'string' || !token.trim() || typeof channelId !== 'string' || !UUID_RE.test(channelId)) {
+    return { allowed: false, code: 'FORBIDDEN', message: 'Invalid chat channel request.' };
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 2500);
+  try {
+    const res = await fetch(
+      `${getBackendInternalUrl()}/api/v2/chat/channels/access?channel_id=${encodeURIComponent(channelId)}`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token.trim()}` },
+        signal: controller.signal,
+      },
+    );
+    if (res.ok) {
+      return { allowed: true };
+    }
+    let body = {};
+    try {
+      body = await res.json();
+    } catch (_) {
+      body = {};
+    }
+    return {
+      allowed: false,
+      code: typeof body.code === 'string' && body.code ? body.code : 'FORBIDDEN',
+      message: typeof body.error === 'string' && body.error ? body.error : 'Unauthorized chat channel access.',
+    };
+  } catch (_) {
+    return { allowed: false, code: 'FORBIDDEN', message: 'Chat authorization service unavailable.' };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function setUserOnlinePresence(userId, isOnline) {
+  if (!userId) return;
+  const uidStr = String(userId);
+  if (redisPubClient && redisPubClient.isOpen) {
+    try {
+      if (isOnline) {
+        const expMs = Date.now() + ONLINE_PRESENCE_TTL_MS;
+        await redisPubClient.zAdd('tyyoj:online_users', [{ score: expMs, value: uidStr }]);
+      } else {
+        await redisPubClient.zRem('tyyoj:online_users', uidStr);
+      }
+    } catch (_) {
+      // Non-fatal Redis presence warning
+    }
+  }
+  if (io) {
+    io.to('chat:presence').emit('chat_presence_update', {
+      user_id: Number(userId),
+      online: Boolean(isOnline),
+    });
+  }
+}
+
+const presenceRefreshInterval = setInterval(() => {
+  if (!redisPubClient || !redisPubClient.isOpen || onlineUserSocketCounts.size === 0) return;
+  const expMs = Date.now() + ONLINE_PRESENCE_TTL_MS;
+  const entries = [];
+  for (const [uidStr, cnt] of onlineUserSocketCounts.entries()) {
+    if (cnt > 0) entries.push({ score: expMs, value: uidStr });
+  }
+  if (entries.length > 0) {
+    void redisPubClient.zAdd('tyyoj:online_users', entries).catch(() => {});
+  }
+}, 30_000);
+presenceRefreshInterval.unref();
 
 /**
  * Verifies against backend that the caller token belongs to an authorized participant of `matchId`.
@@ -717,6 +795,13 @@ io.use(async (socket, next) => {
 io.on('connection', (socket) => {
   const clientIp = socket.data.clientIp || getSocketIp(socket);
   ipActiveCount.set(clientIp, (ipActiveCount.get(clientIp) || 0) + 1);
+  if (socket.data.user && socket.data.user.id) {
+    const uidStr = String(socket.data.user.id);
+    const prevCount = onlineUserSocketCounts.get(uidStr) || 0;
+    onlineUserSocketCounts.set(uidStr, prevCount + 1);
+    socket.join(`chat:user:${uidStr}`);
+    void setUserOnlinePresence(socket.data.user.id, true);
+  }
   const roomOpTimestamps = [];
 
   const allowRoomOp = () => {
@@ -735,6 +820,12 @@ io.on('connection', (socket) => {
     return true;
   };
 
+  socket.on('presence_ping', () => {
+    if (socket.data.user && socket.data.user.id) {
+      void setUserOnlinePresence(socket.data.user.id, true);
+    }
+  });
+
   socket.on('disconnect', () => {
     const nextActive = Math.max(0, (ipActiveCount.get(clientIp) || 1) - 1);
     if (nextActive === 0) ipActiveCount.delete(clientIp);
@@ -743,6 +834,16 @@ io.on('connection', (socket) => {
     const joinedPvp = socket.data.pvpMatchIds;
     const tok = socket.data.token;
     const uid = socket.data.user?.id;
+    if (uid) {
+      const uidStr = String(uid);
+      const nextUidCount = Math.max(0, (onlineUserSocketCounts.get(uidStr) || 1) - 1);
+      if (nextUidCount === 0) {
+        onlineUserSocketCounts.delete(uidStr);
+        void setUserOnlinePresence(uid, false);
+      } else {
+        onlineUserSocketCounts.set(uidStr, nextUidCount);
+      }
+    }
     if (joinedPvp && joinedPvp.size > 0 && tok && uid) {
       for (const matchId of joinedPvp) {
         socket.leave(`pvp:match:${matchId}`);
@@ -807,8 +908,12 @@ io.on('connection', (socket) => {
       return;
     }
 
-    if (room.startsWith('user:') || room.startsWith('pvp:user:')) {
-      const prefix = room.startsWith('pvp:user:') ? 'pvp:user:' : 'user:';
+    if (room.startsWith('user:') || room.startsWith('pvp:user:') || room.startsWith('chat:user:')) {
+      const prefix = room.startsWith('pvp:user:')
+        ? 'pvp:user:'
+        : room.startsWith('chat:user:')
+          ? 'chat:user:'
+          : 'user:';
       const targetId = room.slice(prefix.length).trim();
       const user = await resolveSocketUser();
       if (
@@ -820,6 +925,47 @@ io.on('connection', (socket) => {
           room,
           code: 'FORBIDDEN',
           message: 'Unauthorized user room subscription.',
+        });
+        return;
+      }
+      socket.join(room);
+      socket.emit('joined', { room, success: true });
+      return;
+    }
+
+    if (room === 'chat:presence') {
+      const user = await resolveSocketUser();
+      if (!user) {
+        socket.emit('error', {
+          room,
+          code: 'FORBIDDEN',
+          message: 'Authentication required for presence updates.',
+        });
+        return;
+      }
+      socket.join(room);
+      socket.emit('joined', { room, success: true });
+      return;
+    }
+
+    if (room.startsWith('chat:channel:')) {
+      const channelId = room.slice('chat:channel:'.length).trim();
+      const token = extractToken(socket, isObj ? roomArg : null);
+      const user = await resolveSocketUser();
+      if (!user || !token) {
+        socket.emit('error', {
+          room,
+          code: 'FORBIDDEN',
+          message: 'Authentication required for chat channel.',
+        });
+        return;
+      }
+      const check = await canAccessChatChannelRoom(token, channelId);
+      if (!check.allowed) {
+        socket.emit('error', {
+          room,
+          code: check.code || 'FORBIDDEN',
+          message: check.message || 'Unauthorized chat channel subscription.',
         });
         return;
       }
@@ -913,6 +1059,7 @@ initRedisAdapter(io).catch((err) => {
 });
 
 server.on('close', () => {
+  clearInterval(presenceRefreshInterval);
   void closeRedisAdapter();
 });
 
@@ -939,4 +1086,4 @@ if (require.main === module) {
   process.once('SIGTERM', () => shutdown('SIGTERM'));
 }
 
-module.exports = { server, io, redactJudgeStatusPayload, canViewContestAdminRoom };
+module.exports = { server, io, redactJudgeStatusPayload, canViewContestAdminRoom, canAccessChatChannelRoom };
